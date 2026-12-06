@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       scheme:
-        description: Xcode scheme to build (CageMobile or CageMobileBasic)
+        description: Xcode scheme to build
         required: false
         type: choice
         options: [CageMobile, CageMobileBasic]
@@ -14,6 +14,11 @@ on:
         type: choice
         options: [Debug, Release]
         default: Debug
+      sign:
+        description: Sign the IPA with the CAGE_IOS_* repository secrets when present
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -23,7 +28,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: cage-ios-${{ github.ref }}
+  group: cage-ios-${{ github.ref }}-${{ inputs.configuration || 'Debug' }}
   cancel-in-progress: true
 jobs:
   ios:
@@ -33,6 +38,9 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      SCHEME: ${{ inputs.scheme || 'CageMobile' }}
+      CONFIGURATION: ${{ inputs.configuration || 'Debug' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,41 +72,109 @@ jobs:
           npm --version
       - name: Install UI dependencies
         run: npm ci --prefix ui
-      - name: Build the iOS XCFramework and unsigned device app
-        env:
-          SCHEME: ${{ inputs.scheme || 'CageMobile' }}
+      - name: Build the iOS XCFramework
         run: |
           set -euo pipefail
-          # mobile/build.sh ios: builds mobile-ui, bundled notices, gomobile/gobind,
-          # Cagemobile.xcframework (ios/arm64 + iossimulator/arm64), then
-          # xcodebuild -target CageMobile -sdk iphoneos CODE_SIGNING_ALLOWED=NO.
+          # mobile/build.sh ios also builds mobile-ui, the bundled notices and the
+          # gomobile/gobind tools; it then runs an unsigned Debug device build that
+          # this job replaces with the requested configuration below.
           bash mobile/build.sh ios
           ls -la mobile/.build/ios
-          ls -la mobile/.build/ios/products/Debug-iphoneos || true
-      - name: Assemble unsigned IPA and archives
+          ls -la "mobile/.build/ios/Cagemobile.xcframework"
+      - name: Build the unsigned device app in the requested configuration
+        run: |
+          set -euo pipefail
+          xcodebuild -project mobile/ios/CageMobile.xcodeproj -target "$SCHEME" \
+            -sdk iphoneos -configuration "$CONFIGURATION" CODE_SIGNING_ALLOWED=NO \
+            SYMROOT="$PWD/mobile/.build/ios/products" OBJROOT="$PWD/mobile/.build/ios/obj" \
+            build
+          app="mobile/.build/ios/products/${CONFIGURATION}-iphoneos/${SCHEME}.app"
+          [[ -d "$app" ]] || { echo "missing app bundle: $app" >&2; ls -R mobile/.build/ios/products >&2; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist" || true
+          file "$app/$SCHEME"
+      - name: Assemble the unsigned IPA and archives
         run: |
           set -euo pipefail
           version=$(tr -d '\r\n' < VERSION)
-          scheme="${{ inputs.scheme || 'CageMobile' }}"
-          app="mobile/.build/ios/products/Debug-iphoneos/${scheme}.app"
-          [[ -d "$app" ]] || { echo "missing app bundle: $app" >&2; ls -R mobile/.build/ios/products >&2; exit 1; }
-          out="$(pwd)/_output/ios"
+          app="mobile/.build/ios/products/${CONFIGURATION}-iphoneos/${SCHEME}.app"
+          out="$PWD/_output/ios"
           mkdir -p "$out/payload/Payload"
           cp -R "$app" "$out/payload/Payload/"
           # An unsigned device IPA: Payload/<App>.app zipped, no _CodeSignature.
-          (cd "$out/payload" && zip -qry "../Cage-${version}-ios-arm64-unsigned.ipa" Payload)
+          (cd "$out/payload" && zip -qry "../${SCHEME}-${version}-ios-arm64-${CONFIGURATION}-unsigned.ipa" Payload)
           rm -rf "$out/payload"
-          # Keep the app bundle itself, the XCFramework and any dSYMs.
-          ditto -c -k --sequesterRsrc --keepParent "$app" "$out/${scheme}-${version}-iphoneos-app.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$out/${SCHEME}-${version}-iphoneos-app.zip"
           if [[ -d mobile/.build/ios/Cagemobile.xcframework ]]; then
             ditto -c -k --sequesterRsrc --keepParent mobile/.build/ios/Cagemobile.xcframework "$out/Cagemobile-${version}.xcframework.zip"
           fi
-          find mobile/.build/ios -name '*.dSYM' -maxdepth 6 -print0 2>/dev/null | xargs -0 -r -I{} zip -qry "$out/dSYMs.zip" "{}" || true
-          unzip -l "$out/Cage-${version}-ios-arm64-unsigned.ipa" | head -20
-          (cd "$out" && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
+          find mobile/.build/ios/obj -name '*.dSYM' -maxdepth 8 -print0 2>/dev/null | xargs -0 -r zip -qry "$out/dSYMs.zip" || true
+          unzip -l "$out/${SCHEME}-${version}-ios-arm64-${CONFIGURATION}-unsigned.ipa" | head -20
+      - name: Sign the app with the CAGE_IOS_* secrets
+        if: ${{ inputs.sign }}
+        env:
+          P12_BASE64: ${{ secrets.CAGE_IOS_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.CAGE_IOS_P12_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.CAGE_IOS_MOBILEPROVISION_BASE64 }}
+          IDENTITY: ${{ secrets.CAGE_IOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          version=$(tr -d '\r\n' < VERSION)
+          [[ -n "$P12_BASE64" && -n "$PROFILE_BASE64" && -n "$IDENTITY" ]] || {
+            echo 'CAGE_IOS_P12_BASE64, CAGE_IOS_MOBILEPROVISION_BASE64 and CAGE_IOS_SIGNING_IDENTITY are required to sign.' >&2
+            exit 1
+          }
+          work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+          printf '%s' "$P12_BASE64" | base64 --decode > "$work/dev.p12"
+          printf '%s' "$PROFILE_BASE64" | base64 --decode > "$work/dev.mobileprovision"
+          # A throwaway keychain holds the signing identity for this job only.
+          keychain="$work/sign.keychain-db"
+          security create-keychain -p sign "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p sign "$keychain"
+          security import "$work/dev.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k sign "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" "$(security default-keychain | tr -d ' "')"
+          security find-identity -v -p codesigning "$keychain"
+          # The profile must belong to the app's bundle identifier.
+          security cms -D -i "$work/dev.mobileprovision" > "$work/profile.plist"
+          profile_id=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$work/profile.plist")
+          /usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$work/profile.plist" || true
+          plutil -extract Entitlements xml1 -o "$work/entitlements.plist" "$work/profile.plist"
+          app="$PWD/mobile/.build/ios/products/${CONFIGURATION}-iphoneos/${SCHEME}.app"
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+          echo "profile app id: ${profile_id}  bundle id: ${bundle_id}"
+          case "$profile_id" in
+            *".${bundle_id}") ;;
+            *) echo 'The provisioning profile does not cover this bundle identifier.' >&2; exit 1 ;;
+          esac
+          out="$PWD/_output/ios"
+          rm -rf "$out/signed"; mkdir -p "$out/signed/Payload"
+          cp -R "$app" "$out/signed/Payload/"
+          signed_app="$out/signed/Payload/${SCHEME}.app"
+          cp "$work/dev.mobileprovision" "$signed_app/embedded.mobileprovision"
+          # Nested code first, the bundle last.
+          if [[ -d "$signed_app/Frameworks" ]]; then
+            find "$signed_app/Frameworks" -maxdepth 2 -name '*.framework' -print0 |
+              while IFS= read -r -d '' framework; do
+                codesign --force --timestamp=none --sign "$IDENTITY" --keychain "$keychain" "$framework"
+              done
+          fi
+          codesign --force --timestamp=none --sign "$IDENTITY" --keychain "$keychain" \
+            --entitlements "$work/entitlements.plist" "$signed_app"
+          codesign --verify --deep --strict --verbose=2 "$signed_app"
+          codesign -dv --entitlements - "$signed_app" 2>&1 || true
+          (cd "$out/signed" && zip -qry "../${SCHEME}-${version}-ios-arm64-${CONFIGURATION}-signed.ipa" Payload)
+          rm -rf "$out/signed"
+          unzip -l "$out/${SCHEME}-${version}-ios-arm64-${CONFIGURATION}-signed.ipa" | head -10
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          out="$PWD/_output/ios"
+          (cd "$out" && find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 shasum -a 256 > SHA256SUMS && cat SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: cage-ios-arm64-unsigned
+          name: cage-ios-arm64-${{ inputs.configuration || 'Debug' }}
           path: _output/ios/
           if-no-files-found: error
           overwrite: true
