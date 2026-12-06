@@ -1,0 +1,106 @@
+name: Build Cage iOS app
+on:
+  workflow_dispatch:
+    inputs:
+      scheme:
+        description: Xcode scheme to build (CageMobile or CageMobileBasic)
+        required: false
+        type: choice
+        options: [CageMobile, CageMobileBasic]
+        default: CageMobile
+      configuration:
+        description: Xcode configuration
+        required: false
+        type: choice
+        options: [Debug, Release]
+        default: Debug
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ios-build.yml'
+      - 'mobile/ios/**'
+      - 'mobile/bindings/**'
+permissions:
+  contents: read
+concurrency:
+  group: cage-ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ios:
+    # GitHub's macos-15 image is Apple Silicon with a current Xcode and the iOS SDK.
+    runs-on: macos-15
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the macOS / Xcode toolchain
+        run: |
+          set -euo pipefail
+          [[ "$(uname -s)" == Darwin ]]
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          sw_vers
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            mobile/bindings/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Report versions
+        run: |
+          go version
+          node --version
+          npm --version
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+      - name: Build the iOS XCFramework and unsigned device app
+        env:
+          SCHEME: ${{ inputs.scheme || 'CageMobile' }}
+        run: |
+          set -euo pipefail
+          # mobile/build.sh ios: builds mobile-ui, bundled notices, gomobile/gobind,
+          # Cagemobile.xcframework (ios/arm64 + iossimulator/arm64), then
+          # xcodebuild -target CageMobile -sdk iphoneos CODE_SIGNING_ALLOWED=NO.
+          bash mobile/build.sh ios
+          ls -la mobile/.build/ios
+          ls -la mobile/.build/ios/products/Debug-iphoneos || true
+      - name: Assemble unsigned IPA and archives
+        run: |
+          set -euo pipefail
+          version=$(tr -d '\r\n' < VERSION)
+          scheme="${{ inputs.scheme || 'CageMobile' }}"
+          app="mobile/.build/ios/products/Debug-iphoneos/${scheme}.app"
+          [[ -d "$app" ]] || { echo "missing app bundle: $app" >&2; ls -R mobile/.build/ios/products >&2; exit 1; }
+          out="$(pwd)/_output/ios"
+          mkdir -p "$out/payload/Payload"
+          cp -R "$app" "$out/payload/Payload/"
+          # An unsigned device IPA: Payload/<App>.app zipped, no _CodeSignature.
+          (cd "$out/payload" && zip -qry "../Cage-${version}-ios-arm64-unsigned.ipa" Payload)
+          rm -rf "$out/payload"
+          # Keep the app bundle itself, the XCFramework and any dSYMs.
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$out/${scheme}-${version}-iphoneos-app.zip"
+          if [[ -d mobile/.build/ios/Cagemobile.xcframework ]]; then
+            ditto -c -k --sequesterRsrc --keepParent mobile/.build/ios/Cagemobile.xcframework "$out/Cagemobile-${version}.xcframework.zip"
+          fi
+          find mobile/.build/ios -name '*.dSYM' -maxdepth 6 -print0 2>/dev/null | xargs -0 -r -I{} zip -qry "$out/dSYMs.zip" "{}" || true
+          unzip -l "$out/Cage-${version}-ios-arm64-unsigned.ipa" | head -20
+          (cd "$out" && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cage-ios-arm64-unsigned
+          path: _output/ios/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 14
